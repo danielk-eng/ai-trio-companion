@@ -43,6 +43,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     $("#tab-" + btn.dataset.tab).classList.add("active");
+    if (btn.dataset.tab === "news") loadNews();
     if (btn.dataset.tab === "memory") loadMemory();
     if (btn.dataset.tab === "diary") loadDiary();
     if (btn.dataset.tab === "adaptation") loadAdaptation();
@@ -66,6 +67,7 @@ const TYPE_LABELS = {
 const KIND_LABELS = {
   life: "делится своим днём", followup: "скучает без тебя",
   milestone: "веха отношений", night: "утренний итог", sleepy: "сонная реплика",
+  news: "новость", story: "история",
 };
 
 /* ---------- Скролл: автоскролл только у нижнего края ---------- */
@@ -86,6 +88,59 @@ $("#scroll-down").addEventListener("click", () => {
   $("#chat-scroll").scrollTop = $("#chat-scroll").scrollHeight;
   scrollState();
 });
+
+/* ---------- Новости: карточки в чате и вкладка «Новости» ---------- */
+function newsItems(v) {
+  if (!v) return [];
+  if (typeof v === "string") {
+    try { v = JSON.parse(v); } catch (e) { return []; }
+  }
+  return Array.isArray(v) ? v : [];
+}
+function newsCard(item) {
+  const div = document.createElement("div");
+  div.className = "news-card";
+  const head = document.createElement("div");
+  head.className = "news-head";
+  const badge = document.createElement("span");
+  badge.className = "news-badge";
+  badge.textContent = "новость";
+  head.appendChild(badge);
+  if (item.source) {
+    const src = document.createElement("span");
+    src.className = "news-source";
+    src.textContent = item.source;
+    head.appendChild(src);
+  }
+  const title = document.createElement("div");
+  title.className = "news-title";
+  if (item.link) {
+    const a = document.createElement("a");
+    a.href = item.link;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = item.title;
+    title.appendChild(a);
+  } else {
+    title.textContent = item.title;
+  }
+  div.appendChild(head);
+  div.appendChild(title);
+  if (item.summary) {
+    const sum = document.createElement("div");
+    sum.className = "news-summary";
+    sum.textContent = item.summary;
+    div.appendChild(sum);
+  }
+  return div;
+}
+function appendNewsCards(items) {
+  const wrap = document.createElement("div");
+  wrap.className = "news-cards";
+  for (const it of items) wrap.appendChild(newsCard(it));
+  $("#chat-feed").appendChild(wrap);
+  maybeScroll();
+}
 
 /* ---------- Сообщения ---------- */
 function addMessage(role, text, ts, opts = {}) {
@@ -127,6 +182,13 @@ function addMessage(role, text, ts, opts = {}) {
 
   body.appendChild(bubble);
   body.appendChild(meta);
+  const nItems = newsItems(opts.news);
+  if (nItems.length) {
+    const wrap = document.createElement("div");
+    wrap.className = "news-cards";
+    for (const it of nItems) wrap.appendChild(newsCard(it));
+    body.appendChild(wrap);
+  }
   div.appendChild(avatar);
   div.appendChild(body);
   feed.appendChild(div);
@@ -188,7 +250,8 @@ async function refreshState() {
     renderState(s);
     const pending = await api.get("api/messages/pending");
     for (const m of pending.messages)
-      addMessage("character", m.text, m.ts, { kind: m.kind, mood: m.mood });
+      addMessage("character", m.text, m.ts,
+                 { kind: m.kind, mood: m.mood, news: m.news });
   } catch (e) { /* сервер может перезапускаться */ }
 }
 
@@ -197,45 +260,134 @@ async function loadHistory() {
   const { messages } = await api.get("api/messages");
   $("#chat-feed").innerHTML = "";
   for (const m of messages)
-    addMessage(m.role, m.text, m.ts, { kind: m.kind, mood: m.mood });
+    addMessage(m.role, m.text, m.ts,
+               { kind: m.kind, mood: m.mood, news: m.news });
   stickBottom = true;
   $("#chat-scroll").scrollTop = $("#chat-scroll").scrollHeight;
   scrollState();
 }
 
-/* ---------- Озвучка (speechSynthesis) ---------- */
-let speaking = 0;
+/* ---------- Озвучка: cloud.ru SaluteSpeech → фолбэк speechSynthesis ----------
+   Голоса выбираются в «Персонаже»: значения select — "cloud:<id>" или
+   "browser:<voiceURI|name>". Серверная озвучка идёт через
+   POST /api/voice/speak (WAV), браузерная — через speechSynthesis. */
+const Voice = {
+  cloud: false,        // /api/voice/voices сказал, что cloud.ru настроен
+  queue: [],           // ожидающие озвучки тексты
+  playing: false,      // идёт fetch/воспроизведение одного элемента
+  audio: null,
+  abort: null,
+};
+let speaking = 0;      // всего неозвученных элементов (для hands-free)
 let hfTimer = null;
 
-function pickVoice() {
-  if (!("speechSynthesis" in window)) return null;
-  const voices = speechSynthesis.getVoices();
-  const saved = localStorage.getItem("tts_voice");
-  if (saved) {
-    const v = voices.find((x) => (x.voiceURI || x.name) === saved);
-    if (v) return v;
-  }
-  return voices.find((x) => x.lang && x.lang.toLowerCase().startsWith("ru"))
-      || null;
-}
 function speechRate() {
   return parseFloat(localStorage.getItem("tts_rate") || "1") || 1;
 }
+function selectedVoice() {
+  return localStorage.getItem("tts_voice") || "";
+}
+
+function speakBrowser(text) {
+  return new Promise((resolve) => {
+    if (!("speechSynthesis" in window) || !text) return resolve();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = "ru-RU";
+    const saved = selectedVoice();
+    if (saved.startsWith("browser:")) {
+      const want = saved.slice(8);
+      const v = speechSynthesis.getVoices()
+        .find((x) => (x.voiceURI || x.name) === want);
+      if (v) u.voice = v;
+    } else {
+      const v = speechSynthesis.getVoices()
+        .find((x) => x.lang && x.lang.toLowerCase().startsWith("ru"));
+      if (v) u.voice = v;
+    }
+    u.rate = speechRate();
+    u.onend = resolve;
+    u.onerror = resolve;
+    speechSynthesis.speak(u);
+  });
+}
+
+async function speakCloud(text) {
+  const ctrl = new AbortController();
+  Voice.abort = ctrl;
+  const sel = selectedVoice();
+  const voice = sel.startsWith("cloud:") ? sel.slice(6) : null;
+  const resp = await fetch("api/voice/speak", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, voice, speed: speechRate() }),
+    signal: ctrl.signal,
+  });
+  if (!resp.ok) throw new Error("speak " + resp.status);
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const audio = new Audio(url);
+  Voice.audio = audio;
+  try {
+    await new Promise((resolve) => {
+      const done = () => resolve();
+      audio.onended = done;
+      audio.onerror = done;
+      audio._stop = done;   // зовётся из stopSpeaking()
+      audio.play().catch(done);
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+    if (Voice.audio === audio) Voice.audio = null;
+  }
+}
+
+async function speakOne(text) {
+  const sel = selectedVoice();
+  if (Voice.cloud && sel.startsWith("cloud:")) {
+    try {
+      await speakCloud(text);
+      return;
+    } catch (e) {
+      if (e && e.name === "AbortError") throw e;  // остановлено пользователем
+      /* серверная озвучка отвалилась — говорим браузером */
+    }
+  }
+  await speakBrowser(text);
+}
+
+async function pumpSpeak() {
+  if (Voice.playing || !Voice.queue.length) {
+    if (!Voice.playing && !Voice.queue.length && !speaking) {
+      maybeHandsFreeListen();
+    }
+    return;
+  }
+  Voice.playing = true;
+  const text = Voice.queue.shift();
+  speaking--;
+  try {
+    await speakOne(text);
+  } catch (e) { /* молча пропускаем реплику */ }
+  Voice.playing = false;
+  if (!Voice.queue.length && !speaking) maybeHandsFreeListen();
+  pumpSpeak();
+}
 
 function speakText(text) {
-  if (!state.tts || !("speechSynthesis" in window) || !text) return;
-  const u = new SpeechSynthesisUtterance(text);
-  u.lang = "ru-RU";
-  const v = pickVoice();
-  if (v) u.voice = v;
-  u.rate = speechRate();
+  if (!state.tts || !text) return;
   speaking++;
-  u.onend = () => { speaking--; maybeHandsFreeListen(); };
-  u.onerror = () => { speaking--; maybeHandsFreeListen(); };
-  speechSynthesis.speak(u);
+  Voice.queue.push(text);
+  pumpSpeak();
 }
 
 function stopSpeaking() {
+  Voice.queue = [];
+  if (Voice.abort) { Voice.abort.abort(); Voice.abort = null; }
+  if (Voice.audio) {
+    if (Voice.audio._stop) Voice.audio._stop();
+    Voice.audio.pause();
+    Voice.audio = null;
+  }
   if ("speechSynthesis" in window) speechSynthesis.cancel();
   speaking = 0;
 }
@@ -252,18 +404,140 @@ function maybeHandsFreeListen() {
   }, 700);
 }
 
-/* ---------- Голосовой ввод (Web Speech API) ---------- */
+/* ---------- Голосовой ввод ----------
+   Основной путь: MediaRecorder → POST /api/voice/transcribe (GigaASR/
+   Whisper на cloud.ru). Если сервер недоступен — браузерный
+   SpeechRecognition. */
 const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec = null;
+const hasMediaRecorder = !!(navigator.mediaDevices &&
+                            window.MediaRecorder);
+let rec = null;               // браузерный SpeechRecognition (фолбэк)
 let recFinal = "";
 let recAbort = false;
+let mediaRec = null;
+let recStream = null;
+let recChunks = [];
+let recTimerInt = null;
+let recSeconds = 0;
+const MAX_REC_MS = 55000;     // ~4 МБ webm/opus — под лимит Vercel ~4.5 МБ
 
-if (!SpeechRec) {
+if (!hasMediaRecorder && !SpeechRec) {
   $("#mic-btn").style.display = "none";
   $("#hf-btn").style.display = "none";
 }
 
-function startListening() {
+function pickRecorderMime() {
+  if (!window.MediaRecorder) return "";
+  for (const m of ["audio/webm;codecs=opus", "audio/webm",
+                   "audio/mp4", "audio/ogg;codecs=opus"])
+    if (MediaRecorder.isTypeSupported(m)) return m;
+  return "";
+}
+
+function setRecHint(text) {
+  $("#rec-hint").textContent = text;
+  $("#rec-hint").classList.remove("hidden");
+}
+function hideRecHint() {
+  $("#rec-hint").classList.add("hidden");
+}
+function clearRecTimer() {
+  if (recTimerInt) { clearInterval(recTimerInt); recTimerInt = null; }
+}
+
+function startRecTimer() {
+  recSeconds = 0;
+  clearRecTimer();
+  recTimerInt = setInterval(() => {
+    recSeconds++;
+    setRecHint(`Слушаю… говорите (${recSeconds}с)`);
+    if (recSeconds * 1000 >= MAX_REC_MS) stopListening(false);
+  }, 1000);
+}
+
+async function transcribeBlob(blob) {
+  const fd = new FormData();
+  fd.append("file", blob, "voice.webm");
+  const resp = await fetch("api/voice/transcribe", { method: "POST", body: fd });
+  if (!resp.ok) {
+    let detail = "";
+    try { detail = (await resp.json()).detail || ""; } catch (_) {}
+    throw new Error(detail || "transcribe " + resp.status);
+  }
+  return (await resp.json()).text || "";
+}
+
+function acceptRecognized(text) {
+  if (!text) {
+    hideRecHint();
+    maybeHandsFreeListen();
+    return;
+  }
+  $("#chat-text").value = text;
+  setRecHint(`Распознано: ${text}`);
+  // Короткая пауза: текст виден в поле, можно поправить до отправки.
+  setTimeout(() => {
+    if ($("#chat-text").value.trim() === text) {
+      $("#chat-text").value = "";
+      sendMessage(text);
+    }
+    hideRecHint();
+  }, 1200);
+}
+
+function cleanupRecorder() {
+  clearRecTimer();
+  if (recStream) {
+    recStream.getTracks().forEach((t) => t.stop());
+    recStream = null;
+  }
+  state.listening = false;
+  $("#mic-btn").classList.remove("recording");
+}
+
+function startServerListening() {
+  return navigator.mediaDevices.getUserMedia({ audio: true })
+    .then((stream) => {
+      recStream = stream;
+      const mime = pickRecorderMime();
+      mediaRec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+      recChunks = [];
+      mediaRec.ondataavailable = (e) => {
+        if (e.data && e.data.size) recChunks.push(e.data);
+      };
+      mediaRec.onstop = async () => {
+        const type = mediaRec.mimeType || "audio/webm";
+        const blob = new Blob(recChunks, { type });
+        recChunks = [];
+        mediaRec = null;
+        cleanupRecorder();
+        if (recAbort || !blob.size) {
+          recAbort = false;
+          hideRecHint();
+          maybeHandsFreeListen();
+          return;
+        }
+        recAbort = false;
+        setRecHint("Распознаю…");
+        try {
+          const text = await transcribeBlob(blob);
+          acceptRecognized(text);
+        } catch (e) {
+          setRecHint("Сервер недоступен — пробую браузерное распознавание");
+          startBrowserListening();
+        }
+      };
+      mediaRec.start(500);
+      state.listening = true;
+      $("#mic-btn").classList.add("recording");
+      startRecTimer();
+      setRecHint("Слушаю… говорите (макс ~60с)");
+      $("#chat-text").focus();
+    });
+}
+
+/* Фолбэк: браузерный SpeechRecognition (Chrome/Edge). */
+function startBrowserListening() {
   if (!SpeechRec || state.listening || state.sending) return;
   if (!rec) {
     rec = new SpeechRec();
@@ -283,7 +557,7 @@ function startListening() {
     rec.onend = () => {
       state.listening = false;
       $("#mic-btn").classList.remove("recording");
-      $("#rec-hint").classList.add("hidden");
+      hideRecHint();
       const text = (recFinal || $("#chat-text").value).trim();
       recFinal = "";
       if (text && !recAbort) {
@@ -299,10 +573,8 @@ function startListening() {
       if (fatal) {
         state.handsFree = false;
         $("#hf-btn").classList.remove("on");
-        $("#rec-hint").textContent =
-          "Нет доступа к микрофону — разрешите его в браузере";
-        $("#rec-hint").classList.remove("hidden");
-        setTimeout(() => $("#rec-hint").classList.add("hidden"), 4000);
+        setRecHint("Нет доступа к микрофону — разрешите его в браузере");
+        setTimeout(hideRecHint, 4000);
       }
       // no-speech / aborted — onend всё равно вызовется и перезапустит hf
     };
@@ -312,13 +584,38 @@ function startListening() {
     state.listening = true;
     recAbort = false;
     $("#mic-btn").classList.add("recording");
-    $("#rec-hint").textContent = "Слушаю… говорите";
-    $("#rec-hint").classList.remove("hidden");
+    setRecHint("Слушаю… говорите");
     $("#chat-text").focus();
   } catch (e) { /* уже запущен */ }
 }
 
+function startListening() {
+  if (state.listening || state.sending) return;
+  if (hasMediaRecorder) {
+    startServerListening().catch((e) => {
+      const fatal = e && (e.name === "NotAllowedError" ||
+                          e.name === "SecurityError");
+      setRecHint(fatal
+        ? "Нет доступа к микрофону — разрешите его в браузере"
+        : "Не удалось записать аудио");
+      setTimeout(hideRecHint, 4000);
+      if (!fatal && SpeechRec) startBrowserListening();
+    });
+  } else {
+    startBrowserListening();
+  }
+}
+
 function stopListening(userInitiated) {
+  if (mediaRec && mediaRec.state !== "inactive") {
+    recAbort = !!userInitiated;
+    try { mediaRec.stop(); } catch (e) { /* ignore */ }
+    return;
+  }
+  stopBrowserListening(userInitiated);
+}
+
+function stopBrowserListening(userInitiated) {
   if (!rec || !state.listening) return;
   recAbort = !!userInitiated;
   try { rec.stop(); } catch (e) { /* ignore */ }
@@ -362,32 +659,66 @@ $("#hf-btn").addEventListener("click", () => {
 });
 renderVoiceButtons();
 
-/* Выбор голоса и скорость — на вкладке «Персонаж» */
-function populateVoices() {
+/* Выбор голоса и скорость — на вкладке «Персонаж».
+   Два источника: cloud.ru SaluteSpeech (9 голосов, сервер) и голоса
+   браузера (Web Speech API). Значения: "cloud:<id>" / "browser:<uri>". */
+let voiceMeta = { default_voice: "Bab-Freespeech", voices: [] };
+
+async function populateVoices() {
   const sel = $("#voice-select");
-  if (!("speechSynthesis" in window)) {
-    sel.innerHTML = "<option>Web Speech API недоступен</option>";
-    sel.disabled = true;
-    return;
-  }
-  const voices = speechSynthesis.getVoices().filter((v) =>
-    v.lang && v.lang.toLowerCase().startsWith("ru"));
-  const all = voices.length ? voices : speechSynthesis.getVoices();
   sel.innerHTML = "";
-  for (const v of all) {
-    const o = document.createElement("option");
-    o.value = v.voiceURI || v.name;
-    o.textContent = `${v.name} (${v.lang})`;
-    sel.appendChild(o);
+  try {
+    const v = await api.get("api/voice/voices");
+    voiceMeta = v;
+    Voice.cloud = !!(v.available && v.voices && v.voices.length);
+  } catch (e) {
+    Voice.cloud = false;
+    voiceMeta = { default_voice: "Bab-Freespeech", voices: [] };
   }
+  if (Voice.cloud) {
+    const g = document.createElement("optgroup");
+    g.label = `cloud.ru · ${voiceMeta.tts_model || "SaluteSpeech"}`;
+    for (const vc of voiceMeta.voices) {
+      const o = document.createElement("option");
+      o.value = "cloud:" + vc.id;
+      o.textContent = vc.label;
+      g.appendChild(o);
+    }
+    sel.appendChild(g);
+  }
+  if ("speechSynthesis" in window) {
+    const voices = speechSynthesis.getVoices();
+    const g = document.createElement("optgroup");
+    g.label = "Браузер (Web Speech)";
+    if (!voices.length) {
+      const o = document.createElement("option");
+      o.textContent = "нет голосов браузера";
+      o.disabled = true;
+      g.appendChild(o);
+    }
+    for (const v of voices) {
+      const o = document.createElement("option");
+      o.value = "browser:" + (v.voiceURI || v.name);
+      o.textContent = `${v.name} (${v.lang})`;
+      g.appendChild(o);
+    }
+    sel.appendChild(g);
+  }
+  sel.disabled = !sel.options.length;
   const saved = localStorage.getItem("tts_voice");
-  if (saved) sel.value = saved;
-  if (!sel.value && voices.length) sel.selectedIndex = 0;
+  const known = saved && [...sel.options].some((o) => o.value === saved);
+  if (known) {
+    sel.value = saved;
+  } else if (Voice.cloud) {
+    sel.value = "cloud:" + voiceMeta.default_voice;
+  } else if (sel.options.length) {
+    sel.selectedIndex = 0;
+  }
+  if (sel.value) localStorage.setItem("tts_voice", sel.value);
 }
-if ("speechSynthesis" in window) {
-  populateVoices();
+populateVoices();
+if ("speechSynthesis" in window)
   speechSynthesis.onvoiceschanged = populateVoices;
-}
 $("#voice-select").addEventListener("change", (e) => {
   localStorage.setItem("tts_voice", e.target.value);
 });
@@ -483,6 +814,7 @@ async function sendMessage(text) {
             Math.round(((data.emotion.valence + 1) / 2) * 100) + "%";
           paintScene(data.emotion, false);
           loadProfile();           // профиль мог пополниться
+          if (data.news && data.news.length) appendNewsCards(data.news);
         }
       }
     }
@@ -619,6 +951,46 @@ $("#reset-profile").addEventListener("click", async () => {
   loadProfile();
 });
 
+/* ---------- Новости города ---------- */
+async function loadNews(force) {
+  const box = $("#news-list");
+  if (!force) box.innerHTML = '<p class="hint">Загружаю…</p>';
+  try {
+    const data = await api.get("api/city-news" + (force ? "?refresh=1" : ""));
+    const place = [data.city, data.country].filter(Boolean).join(", ");
+    $("#news-place").textContent =
+      (place ? `Новости: ${place}. ` : "Новости. ") +
+      "Источник — Google News RSS; обновление по таймеру, «демо» — " +
+      "офлайн-новости без сети.";
+    box.innerHTML = "";
+    if (!data.items || !data.items.length) {
+      box.innerHTML = '<p class="hint">Лента пуста — попробуйте ' +
+        "обновить или задайте город персонажу.</p>";
+      return;
+    }
+    for (const it of data.items) {
+      const card = newsCard(it);
+      card.classList.add("news-item");
+      if (it.ts) {
+        const d = document.createElement("div");
+        d.className = "news-date";
+        d.textContent = fmtDateTime(it.ts);
+        card.appendChild(d);
+      }
+      if (it.demo) {
+        const dm = document.createElement("span");
+        dm.className = "news-badge demo";
+        dm.textContent = "демо";
+        card.querySelector(".news-head").appendChild(dm);
+      }
+      box.appendChild(card);
+    }
+  } catch (e) {
+    box.innerHTML = '<p class="hint">Не удалось загрузить ленту.</p>';
+  }
+}
+$("#refresh-news").addEventListener("click", () => loadNews(true));
+
 /* ---------- Память ---------- */
 async function loadMemory() {
   const { memory } = await api.get("api/memory");
@@ -689,7 +1061,7 @@ async function loadGallery() {
     name.textContent = p.name;
     const tag = document.createElement("div");
     tag.className = "gallery-tag";
-    tag.textContent = p.tagline;
+    tag.textContent = p.tagline + (p.city ? ` · ${p.city}` : "");
     const btn = document.createElement("button");
     btn.className = "btn";
     btn.textContent = p.name === current ? "Выбран" : "Выбрать";
@@ -715,6 +1087,11 @@ async function loadPersona() {
   $("#p-name").value = persona.name;
   $("#p-style").value = persona.speech_style;
   $("#p-bio").value = persona.bio;
+  $("#p-city").value = persona.city || "";
+  $("#p-country").value = persona.country || "";
+  $("#p-friends").value = (persona.friends || [])
+    .map((f) => [f.name, f.role, f.relation].filter(Boolean).join(" — "))
+    .join("\n");
   const box = $("#traits-box");
   box.innerHTML = "";
   for (const [key, value] of Object.entries(persona.traits)) {
@@ -736,11 +1113,22 @@ $("#save-persona").addEventListener("click", async () => {
   document.querySelectorAll("#traits-box input").forEach((i) => {
     traits[i.dataset.trait] = Number(i.value);
   });
+  const friends = $("#p-friends").value.split("\n")
+    .map((s) => s.trim()).filter(Boolean)
+    .map((line) => {
+      const parts = line.split(/\s+[—–-]\s+/);
+      return { name: parts[0] || "", role: parts[1] || "",
+               relation: parts[2] || "" };
+    })
+    .filter((f) => f.name);
   await api.put("api/persona", {
     name: $("#p-name").value,
     traits,
     speech_style: $("#p-style").value,
     bio: $("#p-bio").value,
+    city: $("#p-city").value,
+    country: $("#p-country").value,
+    friends,
   });
   const note = $("#persona-saved");
   note.classList.remove("hidden");
